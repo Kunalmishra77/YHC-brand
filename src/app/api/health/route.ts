@@ -18,6 +18,10 @@ async function checkDb(): Promise<boolean | 'demo'> {
   }
 }
 
+/**
+ * Health check. Also called once a day by a Vercel cron (vercel.json) so the free Supabase project
+ * always has activity and is not paused for inactivity (2026-12 outage: project paused, sign-up down).
+ */
 export async function GET() {
   const db = await checkDb();
   const ok = db !== false;

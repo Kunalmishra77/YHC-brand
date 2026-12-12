@@ -3,6 +3,7 @@ import 'server-only';
 import type { z } from 'zod';
 import type { Json } from '@/lib/database.types';
 import { AppError } from '@/lib/errors';
+import { type AuthErrorLike, classifyOtpSendError, OTP_SEND_MESSAGE, type OtpSendProblem } from '@/lib/journey/otp-errors';
 import type { CaptureZone } from '@/lib/journey/types';
 import { ANALYSIS_VERSION } from '@/lib/scan/analyse';
 import { type ScanOutcome, type ZoneAnalysis, decideOutcome, parseScanRules } from '@/lib/scan/rules';
@@ -29,6 +30,19 @@ export function maskEmail(email: string): string {
   return `${shown}@${domain}`;
 }
 
+const OTP_STATUS: Record<OtpSendProblem, number> = { rate_limited: 429, bad_email: 422, no_account: 404, unavailable: 503 };
+
+/**
+ * Turns a Supabase Auth send error into a customer message. Outages are logged (status, code and
+ * error name only, never the email) so the Vercel logs show why codes stopped going out.
+ */
+function otpSendError(error: AuthErrorLike & { message?: string }, mode: 'sign_up' | 'sign_in'): AppError {
+  const problem = classifyOtpSendError(error, mode);
+  if (problem === 'unavailable')
+    console.error('[otp] send failed', { mode, status: error.status, code: error.code, name: error.name });
+  return new AppError(problem === 'unavailable' ? 'otp_send_failed' : problem, OTP_SEND_MESSAGE[problem], OTP_STATUS[problem]);
+}
+
 /** Sends the 6-digit email code (Supabase Auth over our SMTP). New emails get an account. */
 export async function sendEmailCode(input: StartForm): Promise<{ sentTo: string }> {
   const supabase = await createSupabaseServerClient();
@@ -36,11 +50,7 @@ export async function sendEmailCode(input: StartForm): Promise<{ sentTo: string 
     email: input.email,
     options: { shouldCreateUser: true, data: { full_name: input.name } },
   });
-  if (error) {
-    if (error.status === 429)
-      throw new AppError('rate_limited', 'Please wait a minute before asking for a new code.', 429);
-    throw new AppError('otp_send_failed', 'We could not send the code. Please check the email address.', 502);
-  }
+  if (error) throw otpSendError(error, 'sign_up');
   return { sentTo: maskEmail(input.email) };
 }
 
@@ -66,15 +76,7 @@ export async function verifyEmailCode(
 export async function sendSignInCode(email: string): Promise<{ sentTo: string }> {
   const supabase = await createSupabaseServerClient();
   const { error } = await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
-  if (error) {
-    if (error.status === 429)
-      throw new AppError('rate_limited', 'Please wait a minute before asking for a new code.', 429);
-    throw new AppError(
-      'no_account',
-      'We could not find a scan with this email. Please start with your details instead.',
-      404,
-    );
-  }
+  if (error) throw otpSendError(error, 'sign_in');
   return { sentTo: maskEmail(email) };
 }
 
